@@ -1,0 +1,168 @@
+name: Build MC studio EXE
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"          # кириллица в выводе тестов не должна ронять консоль Windows (cp1252)
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Locate project folder
+        run: |
+          $f = Get-ChildItem -Path . -Recurse -Filter mc_studio.py -File | Select-Object -First 1
+          if (-not $f) {
+            Write-Host "ERROR: mc_studio.py not found in repository"
+            Get-ChildItem -Recurse -File | Select-Object -ExpandProperty FullName
+            exit 1
+          }
+          $dir = $f.DirectoryName
+          foreach ($need in @("shop_db.py", "google_auth.py", "ui_kit.py", "assets/bitcell_memesbruh03.ttf")) {
+            if (-not (Test-Path (Join-Path $dir $need))) { Write-Host "ERROR: $need not found next to mc_studio.py"; exit 1 }
+          }
+          # относительный путь с прямыми слэшами: одинаково работает и в pwsh, и в `with:` у actions
+          $rel = (Resolve-Path -LiteralPath $dir -Relative).Replace('\', '/')
+          Write-Host "Project folder: $rel"
+          "PROJECT_DIR=$rel" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller>=6.10,<7"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Check tkinter
+        run: |
+          python -c "import tkinter; print('tkinter OK', tkinter.TkVersion)"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Run tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python -m unittest discover -v
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Smoke test from source (Tk window opens on this runner)
+        continue-on-error: true   # диагностика: не должна мешать сборке exe
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "mc_src_test"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $env:APPDATA = $tmp
+          $env:MC_SELFTEST_OUT = Join-Path $tmp "result.txt"
+          $p = Start-Process -FilePath python -ArgumentList @("mc_studio.py") -PassThru -NoNewWindow
+          $null = $p.Handle
+          $done = $p.WaitForExit(90000)
+          if (-not $done) { $p.Kill($true) }
+          if (Test-Path $env:MC_SELFTEST_OUT) { Get-Content $env:MC_SELFTEST_OUT -Encoding utf8 | Write-Host }
+          if (-not $done) { Write-Host "ERROR: source self-test hung"; exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Host "ERROR: exit code $($p.ExitCode)"; exit 1 }
+
+      - name: Embed Google keys (optional, from repository secrets)
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          if ($env:GOOGLE_CLIENT_ID) {
+            @{ client_id = $env:GOOGLE_CLIENT_ID; client_secret = "$env:GOOGLE_CLIENT_SECRET" } |
+              ConvertTo-Json | Out-File -FilePath google_config.json -Encoding utf8
+            Write-Host "Google keys embedded into the build"
+          } else {
+            Write-Host "No GOOGLE_CLIENT_ID secret: the app will ask for the keys on first Google sign-in"
+          }
+
+      - name: Build exe
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          $pyArgs = @("--noconfirm", "--clean", "--onefile", "--windowed", "--name", "MC_studio",
+                      "--add-data", "assets;assets")
+          if (Test-Path "google_config.json") { $pyArgs += @("--add-data", "google_config.json;.") }
+          python -m PyInstaller @pyArgs mc_studio.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "dist/MC_studio.exe")) { Write-Host "ERROR: exe was not produced"; exit 1 }
+          # кладём готовый файл в фиксированное место в корне рабочей папки
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/release" | Out-Null
+          Copy-Item "dist/MC_studio.exe" "$env:GITHUB_WORKSPACE/release/MC_studio.exe" -Force
+          Get-Item "$env:GITHUB_WORKSPACE/release/MC_studio.exe" | Format-List Name, Length
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: MC_studio_exe
+          path: release/MC_studio.exe
+          if-no-files-found: error
+
+      - name: Smoke test the built exe (window opens, font and database work)
+        continue-on-error: true   # артефакт уже загружен; сбой проверки не должен отнимать готовый exe
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE "release/MC_studio.exe"
+          $tmp = Join-Path $env:RUNNER_TEMP "mc_exe_test"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $out = Join-Path $tmp "result.txt"
+          $env:APPDATA = $tmp                # чистая папка данных, как при первом запуске
+          $env:MC_SELFTEST_OUT = $out        # дочерний процесс наследует переменную
+          $p = Start-Process -FilePath $exe -PassThru
+          $null = $p.Handle
+          $done = $p.WaitForExit(90000)
+          if (-not $done) {
+            Write-Host "---- exe did not finish in 90 s; open windows:"
+            Get-Process | Where-Object { $_.MainWindowTitle } | Format-Table Id, ProcessName, MainWindowTitle -AutoSize | Out-String | Write-Host
+            try {
+              Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+              New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/diag" | Out-Null
+              $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+              [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+              $bmp.Save("$env:GITHUB_WORKSPACE/diag/screen.png")
+            } catch { Write-Host "screenshot failed: $_" }
+            $p.Kill($true)
+          }
+          Write-Host "---- self-test log:"
+          if (Test-Path $out) { Get-Content $out -Encoding utf8 | Write-Host } else { Write-Host "(no result file: the exe never reached main())" }
+          $crash = Join-Path $tmp "MCStudio/crash.log"
+          if (Test-Path $crash) { Write-Host "---- crash.log:"; Get-Content $crash -Encoding utf8 | Write-Host }
+          if (-not $done) { exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Host "ERROR: exe exit code $($p.ExitCode)"; exit 1 }
+          if (-not ((Test-Path $out) -and (Select-String -Path $out -Pattern "SELFTEST OK" -Quiet))) { exit 1 }
+          if (Select-String -Path $out -Pattern "font_loaded=False" -Quiet) {
+            Write-Host "::warning::The Bit Cell font was not loaded in the exe, the app will use Consolas"
+          }
+
+      - name: Upload diagnostics (only if something went wrong)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics
+          path: diag/
+          if-no-files-found: ignore
+
+      - name: Release (only for tags like v1.0)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/MC_studio.exe
